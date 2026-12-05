@@ -14,7 +14,7 @@ from .models import (
     TopologyCreate,
     TopologyResponse,
 )
-from .sr import Graph, GraphError, Segment, plan, revalidate, validate_stack
+from .sr import Graph, GraphError, Segment, plan, revalidate
 from .store import Store
 
 app = FastAPI(
@@ -48,12 +48,15 @@ def _registration_or_404(topo: dict, registration_id: str) -> dict:
     return reg
 
 
-def _topology_response(rec: dict) -> TopologyResponse:
-    graph: Graph = rec["graph"]
+def _topology_response(
+    rec: dict, *, version: int | None = None, graph: Graph | None = None
+) -> TopologyResponse:
+    graph = rec["graph"] if graph is None else graph
+    version = rec["version"] if version is None else version
     return TopologyResponse(
         id=rec["id"],
         name=rec["name"],
-        version=rec["version"],
+        version=version,
         nodes=graph.nodes(),
         edges=graph.edges(),
         created_at=rec["created_at"],
@@ -69,7 +72,9 @@ def _registration_response(reg: dict) -> RegistrationResponse:
         segments=reg["segments"],
         topology_version=reg["topology_version"],
         created_at=reg["created_at"],
-        history=reg["history"],
+        # Copy so a concurrent revalidation append cannot mutate the list
+        # while pydantic is serialising this response.
+        history=[dict(entry) for entry in reg["history"]],
     )
 
 
@@ -104,7 +109,10 @@ def create_topology(body: TopologyCreate) -> TopologyResponse:
 
 @app.get("/topologies/{topology_id}", response_model=TopologyResponse)
 def get_topology(topology_id: str) -> TopologyResponse:
-    return _topology_response(_topology_or_404(topology_id))
+    topo = _topology_or_404(topology_id)
+    # version and edges come from one pinned complete snapshot.
+    version, graph = store.snapshot(topo)
+    return _topology_response(topo, version=version, graph=graph)
 
 
 @app.post("/topologies/{topology_id}/plans", response_model=PlanResponse)
@@ -117,11 +125,14 @@ def create_plan(topology_id: str, body: PlanRequest) -> PlanResponse:
     stack fits within the label limit.
     """
     topo = _topology_or_404(topology_id)
+    # Pin one complete version for the whole computation; a cost-update
+    # batch committing concurrently cannot mix old and new costs into it.
+    version, graph = store.snapshot(topo)
     try:
-        result = plan(topo["graph"], body.path, body.label_limit)
+        result = plan(graph, body.path, body.label_limit)
     except GraphError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return PlanResponse(**result.to_dict())
+    return PlanResponse(**result.to_dict(), topology_version=version)
 
 
 @app.post(
@@ -132,14 +143,22 @@ def create_plan(topology_id: str, body: PlanRequest) -> PlanResponse:
 def create_registration(
     topology_id: str, body: RegistrationCreate
 ) -> RegistrationResponse:
-    """Register an adopted segment stack (validated against current costs)."""
+    """Register an adopted segment stack (validated against current costs).
+
+    Validation, the version stamp and persistence happen atomically in the
+    store: the stack is checked against exactly the topology version that
+    is recorded on the new registration.  A stack that does not apply to
+    the current complete topology is rejected with 400 and nothing is
+    saved.
+    """
     topo = _topology_or_404(topology_id)
     try:
         segments = [Segment.from_dict(s.model_dump()) for s in body.segments]
-        validate_stack(topo["graph"], body.path, segments, body.label_limit)
+        reg = store.create_registration(
+            topo, body.path, body.label_limit, segments
+        )
     except GraphError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    reg = store.create_registration(topo, body.path, body.label_limit, segments)
     return _registration_response(reg)
 
 
@@ -191,16 +210,20 @@ def revalidate_registration(topology_id: str, registration_id: str) -> Revalidat
     """
     topo = _topology_or_404(topology_id)
     reg = _registration_or_404(topo, registration_id)
+    # The whole revalidation — deviation scan AND alternative planning —
+    # runs against this one pinned complete version.  The version recorded
+    # in the audit entry and returned to the caller is exactly this one.
+    used_version, graph = store.snapshot(topo)
     segments = [Segment.from_dict(s) for s in reg["segments"]]
     try:
-        result = revalidate(topo["graph"], reg["path"], segments, reg["label_limit"])
+        result = revalidate(graph, reg["path"], segments, reg["label_limit"])
     except GraphError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     store.append_history(
         reg,
         {
-            "topology_version": topo["version"],
+            "topology_version": used_version,
             "status": result.status,
             "deviation": result.deviation.to_dict() if result.deviation else None,
         },
@@ -211,7 +234,9 @@ def revalidate_registration(topology_id: str, registration_id: str) -> Revalidat
         alternative = None
     else:
         assert result.alternative is not None
-        alternative = PlanResponse(**result.alternative.to_dict())
+        alternative = PlanResponse(
+            **result.alternative.to_dict(), topology_version=used_version
+        )
         if result.alternative.feasible:
             detail = (
                 "registered stack may deviate from the specified line; "
@@ -225,7 +250,7 @@ def revalidate_registration(topology_id: str, registration_id: str) -> Revalidat
     return RevalidateResponse(
         registration_id=reg["id"],
         topology_id=topo["id"],
-        topology_version=topo["version"],
+        topology_version=used_version,
         status=result.status,
         deviation=result.deviation.to_dict() if result.deviation else None,
         alternative=alternative,

@@ -52,6 +52,10 @@ class PlanResponse(BaseModel):
     min_labels_required: int
     segments: Optional[list[SegmentModel]]
     detail: str
+    # The single complete topology version this plan was computed from.
+    # Always paired with the costs of that version; never a half-applied
+    # re-pricing batch.
+    topology_version: Optional[int] = None
 
 
 class RegistrationCreate(BaseModel):

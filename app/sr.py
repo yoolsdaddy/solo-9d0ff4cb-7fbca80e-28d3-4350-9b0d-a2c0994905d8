@@ -42,6 +42,17 @@ class Graph:
     def __init__(self) -> None:
         self._adj: dict[str, dict[str, int]] = {}
 
+    def copy(self) -> "Graph":
+        """Return an independent deep-ish copy (costs are immutable ints).
+
+        Published topology versions are treated as immutable snapshots, so a
+        re-pricing batch builds its candidate on a copy and only swaps it in
+        once every update has been validated.
+        """
+        cloned = Graph()
+        cloned._adj = {u: dict(neighbours) for u, neighbours in self._adj.items()}
+        return cloned
+
     # -- construction --------------------------------------------------
     def add_edge(self, source: str, target: str, cost: int) -> None:
         if source == target:

@@ -21,6 +21,23 @@
   （位置、期望下一跳、可能分流到的替代下一跳），并按新代价重新规划替代栈；替代栈
   也不可行时明确报告无解。原登记永不修改，复核结果追加进审计历史。
 
+## 版本与原子性语义（调价 × 用图）
+
+- **调价整批原子生效**：`POST /cost-updates` 先在当前版本图的私有副本上校验并应用
+  整批更新（所有链路必须存在、代价为正整数）。整批成功才一次性发布为新图、版本号
+  **只 +1 一次**；任一条更新非法则返回 400，副本丢弃，**原代价与原版本号保持不变**
+  （不会出现“前几条已改、后一条报错”的半批状态）。
+- **每个结果来自同一个完整版本**：拓扑查询、规划、复核都会先固定一个
+  `(version, graph)` 快照；已发布的图不可变（调价总是复制出新图再换发），因此一次
+  规划/复核中的最短路计数、偏离扫描与替代栈规划绝不会混用两版代价。
+- **与调价交错时**：并发请求可以落在整批生效前的版本或生效后的版本，两者都是完整
+  一致的版本；系统保证不会出现半批代价，也不会把旧代价算出的结果标成新版本。
+- **登记即定版**：新建登记在存储临界区内对“当前完整版本”校验段栈，通过后才保存，
+  登记的 `topology_version` 就是校验所用版本；不适用则 400 且不写入。
+- **复核注明实际版本**：`RevalidateResponse.topology_version` 与每条审计历史的
+  `topology_version` 均为本次复核实际使用的版本（替代栈携带同一版本）。
+  `PlanResponse.topology_version` 同理标明规划所用版本。原登记及其版本永不被改写。
+
 ## 运行
 
 ```bash
@@ -41,7 +58,7 @@ uvicorn app.main:app --reload
 | --- | --- | --- |
 | POST | `/topologies` | 录入有向拓扑（名称 + 链路列表） |
 | GET | `/topologies/{tid}` | 查看拓扑与当前版本 |
-| POST | `/topologies/{tid}/plans` | 为指定线路规划最少标签段栈 |
+| POST | `/topologies/{tid}/plans` | 为指定线路规划最少标签段栈（响应含 `topology_version`） |
 | POST | `/topologies/{tid}/registrations` | 登记采用的段栈（先按当前代价校验） |
 | GET | `/topologies/{tid}/registrations` | 列出全部登记 |
 | GET | `/topologies/{tid}/registrations/{rid}` | 查看原登记与复核历史 |
@@ -72,7 +89,10 @@ curl -s -X POST localhost:8000/topologies/<tid>/registrations -H 'Content-Type: 
 curl -s -X POST localhost:8000/topologies/<tid>/cost-updates -H 'Content-Type: application/json' \
   -d '{"updates":[{"source":"C","target":"D","cost":3}]}'
 # 5. 复核：status=at_risk，最早可能偏离第 0 跳（A 处可能分流到 E），
-#    并给出替代栈 [节点段 A->C, 节点段 C->D]（2 个标签）
+#    并按“优先节点段、优先更长跳跃”的平局规则给出替代栈
+#    [节点段 A->B (A-B), 节点段 B->D (B-C-D)]（2 个标签；
+#    [节点段 A->C, 节点段 C->D] 同为 2 标签的合法分解），
+#    响应与历史均注明实际使用的 topology_version=2
 curl -s -X POST localhost:8000/topologies/<tid>/registrations/<rid>/revalidate
 ```
 
@@ -89,6 +109,21 @@ python3 -m pytest -q
   最早偏离跳定位（段首/段中/不可达）、邻接段永不走偏、登记校验。
 - `tests/test_api.py`：建拓扑 → 规划 → 登记 → 调价 → 复核全生命周期，
   原登记保留与审计历史、无解分支、各类 400/404。
+- `tests/test_versioning.py`：调价批次原子性（中间含不存在链路时整批回滚、
+  版本不升、代价不变）、成功批次整批生效只升一版、登记版本戳与校验版本一致、
+  旧栈不能盖新版登记、复核响应/历史版本与实际计算版本一致，以及多线程 + ASGI
+  交错压测（每个计划/复核结果都与所标注版本的图重算结果逐字一致）。
+
+对正在运行的服务（含 Docker Compose 启动的实例）做真实 HTTP 交错校验：
+
+```bash
+docker compose up --build        # 另一个终端
+python3 scripts/interleave_check.py http://localhost:8000
+# 61 项检查：并发计划/复核/登记与调价交错下的版本一致性，以及失败批次原子性
+```
+
+该脚本只用标准库与 `app.sr`（纯标准库核心），会在本地重建每个版本的图，
+把每个响应与对应版本的重算结果比对；退出码 0 表示全部通过。
 
 ## 设计说明与已知限制
 
